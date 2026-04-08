@@ -351,6 +351,7 @@ def convert_to_xml_string2(img_w, img_h, img_path, classes, result,
     #res_segm = result[1]
     res_bbox = {}
     res_segm ={}
+    tb_cls_id = classes.index('text_block')
     for idx in range(len(classes)):
         res_bbox[idx]=[]
         res_segm[idx]=[]
@@ -359,8 +360,8 @@ def convert_to_xml_string2(img_w, img_h, img_path, classes, result,
         s_bbox=bbox.to("cpu").detach().numpy().copy().tolist()
         s_bbox.append(float(score))
         res_bbox[cls].append(s_bbox)
-        res_segm[cls].append(segm.to("cpu").detach().numpy().copy())
-
+        if cls == tb_cls_id:
+            res_segm[cls].append(segm.to("cpu").detach().numpy().copy())
 
     # convert text block masks to polygons
     tb_polygons = textblock_to_polygon(classes, res_segm, min_bbox_size)
@@ -479,6 +480,7 @@ def convert_to_xml_string_with_data(img_w, img_h, img_path, classes, result,
 
     res_bbox = {}
     res_segm ={}
+    tb_cls_id = classes.index('text_block')
     for idx in range(len(classes)):
         res_bbox[idx]=[]
         res_segm[idx]=[]
@@ -487,13 +489,12 @@ def convert_to_xml_string_with_data(img_w, img_h, img_path, classes, result,
         s_bbox=bbox.to("cpu").detach().numpy().copy().tolist()
         s_bbox.append(float(score))
         res_bbox[cls].append(s_bbox)
-        res_segm[cls].append(segm.to("cpu").detach().numpy().copy())
+        if cls == tb_cls_id:
+            res_segm[cls].append(segm.to("cpu").detach().numpy().copy())
 
     tb_polygons = textblock_to_polygon(classes, res_segm, min_bbox_size)
     tb_polygons = refine_tb_polygons(tb_polygons)
     tb_info, ad_info, independ_lines =  get_relationship(res_bbox, tb_polygons, classes)
-
-    tb_cls_id = classes.index('text_block')
     if use_block_ad:
         ba_cls_id = classes.index('block_ad')
         for i_ba, block_ad in enumerate(res_bbox[ba_cls_id]):
