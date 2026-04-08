@@ -113,37 +113,40 @@ class LayoutDetector:
         return img
 
 
-def textblock_to_polygon(classes, res_segm, min_bbox_size=5):
+def _masks_to_polygons(segm_list, min_bbox_size=5):
+    """Convert a list of numpy mask arrays to polygons (findContours+approxPolyDP)."""
     import cv2
     import numpy as np
-    tb_cls_id = classes.index('text_block')
     polygons = []
 
-    for segm in res_segm[tb_cls_id]:
+    for segm in segm_list:
         mask_img = segm.astype(np.uint8)
-        contours, _ = cv2.findContours(mask_img, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE) # 輪郭、階層の抽出
-        if len(contours)==0: # 領域が存在しないケース
+        contours, _ = cv2.findContours(mask_img, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if len(contours) == 0:
             polygons.append(None)
             continue
 
-        # 領域が存在するケース
-        # 複数のcontourに分裂している場合、頂点数の多いもののみを主領域として採用する。 # method4とする
         main_contours_id = 0
         for i in range(len(contours)):
             if len(contours[i]) > len(contours[main_contours_id]):
                 main_contours_id = i
-        if len(contours[main_contours_id])<4:
-            # 主領域が小さい場合、領域は存在しないものとして除外
+        if len(contours[main_contours_id]) < 4:
             polygons.append(None)
             continue
         arclen = cv2.arcLength(contours[main_contours_id], True)
         app_cnt = cv2.approxPolyDP(contours[main_contours_id], epsilon=0.001 * arclen, closed=True)
         _, _, w, h = make_bbox_from_poly(app_cnt)
         if w < min_bbox_size and h < min_bbox_size:
+            polygons.append(None)
             continue
         polygons.append(app_cnt)
 
     return polygons
+
+
+def textblock_to_polygon(classes, res_segm, min_bbox_size=5):
+    tb_cls_id = classes.index('text_block')
+    return _masks_to_polygons(res_segm[tb_cls_id], min_bbox_size)
 
 
 def add_text_block_head(s, poly, conf=0.0, indent=''):
@@ -233,6 +236,52 @@ def refine_tb_polygons(polygons, margin: int = 50):
                 break
 
     return res_polygons
+
+
+def gpu_refine_tb_masks(tb_masks, threshold=0.95):
+    """Remove contained text_block masks on GPU.
+
+    For each pair (i, j), if mask_i's area overlapping with mask_j
+    divided by mask_i's total area >= threshold, mask_i is considered
+    contained inside mask_j and is removed.
+
+    This is the mask-domain equivalent of refine_tb_polygons(margin=50).
+    The containment criterion differs: polygon-vertex check vs area-ratio.
+    Use test_gpu_refine.py --sweep to calibrate the threshold.
+
+    Args:
+        tb_masks: bool tensor (N_tb, H, W) on CUDA.
+        threshold: containment ratio threshold (default 0.95).
+
+    Returns:
+        survived: bool tensor (N_tb,) on same device — True for masks
+                  that are NOT contained inside another mask.
+    """
+    import torch
+
+    N = tb_masks.shape[0]
+    device = tb_masks.device
+    if N <= 1:
+        return torch.ones(N, dtype=torch.bool, device=device)
+
+    # Pre-compute areas and move loop-control to CPU to avoid O(N) implicit GPU syncs
+    areas_gpu = tb_masks.view(N, -1).sum(dim=1).float()  # (N,)
+    areas = areas_gpu.cpu().tolist()
+    survived = [True] * N
+
+    for i in range(N):
+        if not survived[i] or areas[i] == 0:
+            survived[i] = False
+            continue
+        # Intersection of mask_i with all masks: broadcast (H,W) & (N,H,W)
+        intersection = (tb_masks[i] & tb_masks).view(N, -1).sum(dim=1).float()
+        ratio = intersection / areas[i]
+        ratio[i] = 0.0  # exclude self
+        if (ratio >= threshold).any():
+            survived[i] = False
+
+    return torch.tensor(survived, dtype=torch.bool, device=device)
+
 
 def get_relationship(res_bbox, tb_polygons, classes, use_block_ad: bool = True, score_thr: float = 0.3):
     import cv2
@@ -478,22 +527,70 @@ def convert_to_xml_string_with_data(img_w, img_h, img_path, classes, result,
     s = f'<PAGE IMAGENAME = "{img_name}" WIDTH = "{img_w}" HEIGHT = "{img_h}">\n'
     #print(result)
 
-    res_bbox = {}
-    res_segm ={}
     tb_cls_id = classes.index('text_block')
-    for idx in range(len(classes)):
-        res_bbox[idx]=[]
-        res_segm[idx]=[]
-    for bbox,segm,cls,score in zip(result.pred_instances.bboxes,result.pred_instances.masks,result.pred_instances.labels,result.pred_instances.scores):
-        cls=int(cls)
-        s_bbox=bbox.to("cpu").detach().numpy().copy().tolist()
-        s_bbox.append(float(score))
-        res_bbox[cls].append(s_bbox)
-        if cls == tb_cls_id:
-            res_segm[cls].append(segm.to("cpu").detach().numpy().copy())
 
-    tb_polygons = textblock_to_polygon(classes, res_segm, min_bbox_size)
-    tb_polygons = refine_tb_polygons(tb_polygons)
+    # Detect whether masks are on GPU
+    masks_on_gpu = (hasattr(result.pred_instances, 'masks')
+                    and hasattr(result.pred_instances.masks, 'is_cuda')
+                    and result.pred_instances.masks.is_cuda)
+
+    if masks_on_gpu:
+        # === GPU PATH: overlap removal on GPU, transfer only surviving masks ===
+        # (a) Batch-transfer small data (bboxes/labels/scores) to CPU
+        all_bboxes = result.pred_instances.bboxes.cpu().numpy()
+        all_labels = result.pred_instances.labels.cpu().numpy()
+        all_scores = result.pred_instances.scores.cpu().numpy()
+
+        res_bbox = {i: [] for i in range(len(classes))}
+        tb_global_indices = []  # index into pred_instances for each text_block
+        for idx in range(len(all_labels)):
+            cls = int(all_labels[idx])
+            s_bbox = all_bboxes[idx].tolist()
+            s_bbox.append(float(all_scores[idx]))
+            res_bbox[cls].append(s_bbox)
+            if cls == tb_cls_id:
+                tb_global_indices.append(idx)
+
+        # (b) GPU overlap removal
+        N_tb = len(tb_global_indices)
+        tb_polygons = [None] * N_tb
+        if N_tb > 0:
+            tb_masks_gpu = result.pred_instances.masks[tb_global_indices]
+            survived = gpu_refine_tb_masks(tb_masks_gpu)
+
+            # (c) Transfer only surviving masks to CPU (batch) + polygon extraction
+            survived_list = survived.cpu().tolist()
+            surviving_local = [i for i in range(N_tb) if survived_list[i]]
+            if surviving_local:
+                surviving_masks_np = tb_masks_gpu[surviving_local].cpu().numpy()
+                surviving_masks = [surviving_masks_np[j] for j in range(len(surviving_local))]
+            else:
+                surviving_masks = []
+            polys = _masks_to_polygons(surviving_masks, min_bbox_size)
+            for local_idx, poly in zip(surviving_local, polys):
+                tb_polygons[local_idx] = poly
+    else:
+        # === ORIGINAL CPU PATH ===
+        res_bbox = {}
+        res_segm = {}
+        for idx in range(len(classes)):
+            res_bbox[idx] = []
+            res_segm[idx] = []
+        for bbox, segm, cls, score in zip(
+            result.pred_instances.bboxes,
+            result.pred_instances.masks,
+            result.pred_instances.labels,
+            result.pred_instances.scores,
+        ):
+            cls = int(cls)
+            s_bbox = bbox.to("cpu").detach().numpy().copy().tolist()
+            s_bbox.append(float(score))
+            res_bbox[cls].append(s_bbox)
+            if cls == tb_cls_id:
+                res_segm[cls].append(segm.to("cpu").detach().numpy().copy())
+
+        tb_polygons = textblock_to_polygon(classes, res_segm, min_bbox_size)
+        tb_polygons = refine_tb_polygons(tb_polygons)
     tb_info, ad_info, independ_lines =  get_relationship(res_bbox, tb_polygons, classes)
     if use_block_ad:
         ba_cls_id = classes.index('block_ad')
